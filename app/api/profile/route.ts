@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireUserId } from "@/lib/supabase/require-user";
 import { toHttpError } from "@/lib/api-validation";
 
-const PROFILE_FIELDS = "email, nickname, avatar_url, currency, timezone";
+const PROFILE_FIELDS =
+  "email, nickname, avatar_url, currency, timezone, show_stats_quick_list";
 
 type Profile = {
   email: string;
@@ -10,6 +11,7 @@ type Profile = {
   avatar_url: string | null;
   currency: string;
   timezone: string;
+  show_stats_quick_list: boolean;
 };
 
 /** 资料读取：网页端只访问 /api/profile，由 Next 后端访问 Supabase */
@@ -32,6 +34,7 @@ export async function GET() {
       avatar_url: row?.avatar_url ?? null,
       currency: row?.currency ?? "CNY",
       timezone: row?.timezone ?? "Asia/Shanghai",
+      show_stats_quick_list: row?.show_stats_quick_list ?? false,
     };
     return NextResponse.json({ profile });
   } catch (e) {
@@ -43,21 +46,36 @@ export async function GET() {
   }
 }
 
-/** 资料更新：只接受昵称，用户身份一律取服务端会话，不接受客户端传入 */
+/** 资料更新：接受昵称与显示偏好（可单独提交其一），身份取服务端会话 */
 export async function PUT(req: NextRequest) {
   try {
     const body = await req.json();
-    if (
-      typeof body.nickname !== "string" ||
-      !body.nickname.trim() ||
-      body.nickname.length > 32
-    )
-      return NextResponse.json({ error: "昵称需为 1-32 字" }, { status: 400 });
+    const patch: Record<string, unknown> = {};
+
+    if (body.nickname !== undefined) {
+      if (
+        typeof body.nickname !== "string" ||
+        !body.nickname.trim() ||
+        body.nickname.length > 32
+      )
+        return NextResponse.json({ error: "昵称需为 1-32 字" }, { status: 400 });
+      patch.nickname = body.nickname.trim();
+    }
+    if (body.show_stats_quick_list !== undefined) {
+      if (typeof body.show_stats_quick_list !== "boolean")
+        return NextResponse.json(
+          { error: "show_stats_quick_list 需为布尔值" },
+          { status: 400 },
+        );
+      patch.show_stats_quick_list = body.show_stats_quick_list;
+    }
+    if (Object.keys(patch).length === 0)
+      return NextResponse.json({ error: "没有可更新字段" }, { status: 400 });
 
     const { supabase, userId } = await requireUserId();
     const { error } = await supabase
       .from("profiles")
-      .upsert({ id: userId, nickname: body.nickname.trim() }, { onConflict: "id" });
+      .upsert({ id: userId, ...patch }, { onConflict: "id" });
     if (error) throw error;
     return NextResponse.json({ ok: true });
   } catch (e) {

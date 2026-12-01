@@ -1,6 +1,7 @@
 "use client";
 
 import { createClient } from "@/lib/supabase/client";
+import { buildUnifiedLoginUrl, getNexusHubUrl } from "@/lib/supabase/config";
 
 /** 后台自动请求（如全局账本初始化）401 时只返回响应，不驱动整页跳转 */
 export type ApiFetchInit = RequestInit & { skipAuthRedirect?: boolean };
@@ -53,7 +54,11 @@ export async function redirectToLogin(from?: string): Promise<void> {
   } catch {
     /* 清理失败也继续跳登录页 */
   }
-  window.location.replace(`/auth/login?redirectTo=${encodeURIComponent(safe)}`);
+  const hubUrl = getNexusHubUrl();
+  const target = hubUrl
+    ? buildUnifiedLoginUrl(new URL(safe, window.location.origin).toString())
+    : `/auth/login?redirectTo=${encodeURIComponent(safe)}`;
+  window.location.replace(target);
 }
 
 export async function apiFetch(
@@ -64,5 +69,12 @@ export async function apiFetch(
   // cookie 会自动随同源请求发送，无需手动附加 Authorization
   const res = await fetch(input, fetchInit);
   if (res.status === 401 && !skipAuthRedirect) await redirectToLogin();
+  if (res.status === 403 && !skipAuthRedirect && typeof window !== "undefined") {
+    const cloned = res.clone();
+    const json = (await cloned.json().catch(() => null)) as { error?: string } | null;
+    if (json?.error?.includes("无权访问该应用")) {
+      window.location.replace("/forbidden");
+    }
+  }
   return res;
 }

@@ -39,7 +39,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { BottomNav } from "@/components/bottom-nav";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, redirectToLogin } from "@/lib/api";
 import { useLedger } from "@/components/ledger-provider";
 import { LedgerSwitcher } from "@/components/ledger-switcher";
 import { ChatSessionDrawer } from "@/components/chat-session-drawer";
@@ -115,19 +115,62 @@ type ChatView = {
 
 type MutableRef<T> = { current: T };
 
+type SpeechResultLike = ArrayLike<{ transcript: string }> & { isFinal: boolean };
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start(): void;
+  stop(): void;
+  onresult: ((e: { results: ArrayLike<SpeechResultLike> }) => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+};
+
 type ChatProps = {
   initialMessages: UIMessage[];
   sessionRef: MutableRef<string | null>;
   ledgerIdRef: MutableRef<string | null>;
   ledgerId: string | null;
   statsVersion: number;
+  showStatsQuickList: boolean;
+  /** 登录态：null 表示尚未确认，false 表示未登录（点功能直接跳登录） */
+  signedIn: boolean | null;
   onSessionCreated: (id: string) => void;
   onMessagesSaved: () => void;
 };
 
 export default function Home() {
   const [mounted, setMounted] = useState(false);
+  const [showStatsQuickList, setShowStatsQuickList] = useState(false);
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
   useEffect(() => setMounted(true), []);
+
+  // 一次请求同时确认登录态与统计栏偏好；未登录不触发跳转，但功能按钮点击时主动跳登录
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await apiFetch("/api/profile", { skipAuthRedirect: true });
+        if (!active) return;
+        if (res.status === 401) {
+          setSignedIn(false);
+          return;
+        }
+        setSignedIn(true);
+        if (!res.ok) return;
+        const j = (await res.json()) as {
+          profile?: { show_stats_quick_list?: boolean };
+        };
+        if (active) setShowStatsQuickList(j.profile?.show_stats_quick_list ?? false);
+      } catch {
+        if (active) setSignedIn(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const { ledgerId } = useLedger();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -206,6 +249,8 @@ export default function Home() {
             ledgerIdRef={ledgerIdRef}
             ledgerId={ledgerId}
             statsVersion={historyVersion}
+            showStatsQuickList={showStatsQuickList}
+            signedIn={signedIn}
             onSessionCreated={onSessionCreated}
             onMessagesSaved={onMessagesSaved}
           />
@@ -229,14 +274,51 @@ export default function Home() {
 }
 
 function ChatPlaceholder() {
+  const goLogin = () => void redirectToLogin();
   return (
-    <main className="flex-1 space-y-4 px-3 pt-4">
-      <Row role="ai">
-        <Bubble role="ai">
-          你好，我是小账房 👋 跟我说一句话就能记账，也可以问我“最近花了多少”。
-        </Bubble>
-      </Row>
-    </main>
+    <>
+      <main className="flex-1 space-y-4 px-3 pt-4">
+        <Row role="ai">
+          <Bubble role="ai">
+            你好，我是小账房 👋 跟我说一句话就能记账，也可以问我“最近花了多少”。
+          </Bubble>
+        </Row>
+      </main>
+      <div className="fixed bottom-[64px] left-1/2 z-20 w-full max-w-[480px] -translate-x-1/2 px-3 pb-3">
+        <div className="glass rounded-2xl px-3 py-2.5 shadow-2xl shadow-black/40 backdrop-blur-xl">
+          <div className="chips mb-2.5 flex gap-2 overflow-x-auto pb-1">
+            <Chip icon={<PieChart className="h-3 w-3" />} label="本月花了多少" onClick={goLogin} />
+            <Chip icon={<List className="h-3 w-3" />} label="最近5笔" onClick={goLogin} />
+            <Chip icon={<CalendarDays className="h-3 w-3" />} label="今天支出" onClick={goLogin} />
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={goLogin}
+              className="h-10 flex-1 rounded-full border border-white/10 bg-white/5 px-4 text-left text-sm text-slate-500 outline-none"
+            >
+              跟我说一句话就能记账
+            </button>
+            <button
+              type="button"
+              onClick={goLogin}
+              className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-gradient-to-br from-rose-500 to-red-600 shadow-lg shadow-rose-500/40"
+              title="点按说话（语音记账）"
+            >
+              <Mic className="h-4 w-4 text-white" />
+            </button>
+            <button
+              type="button"
+              onClick={goLogin}
+              className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 shadow-lg shadow-indigo-500/40"
+              title="发送"
+            >
+              <Send className="h-4 w-4 text-white" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -246,6 +328,8 @@ function Chat({
   ledgerIdRef,
   ledgerId,
   statsVersion,
+  showStatsQuickList,
+  signedIn,
   onSessionCreated,
   onMessagesSaved,
 }: ChatProps) {
@@ -310,8 +394,9 @@ function Chat({
     },
   });
 
-  const recRef = useRef<{ start(): void; stop(): void } | null>(null);
+  const recRef = useRef<SpeechRecognitionLike | null>(null);
   const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({
@@ -321,24 +406,32 @@ function Chat({
   }, [messages, status]);
 
   const submit = (text: string) => {
+    // 未登录时点功能按钮（含空输入点发送）主动跳登录，而不是等请求 401 后再跳
+    if (signedIn === false) {
+      void redirectToLogin();
+      return;
+    }
     const t = text.trim();
     if (!t || status === "submitted" || status === "streaming") return;
-
-    // 登录态以服务端为准：页面本身由 proxy 守卫；会话中途失效时，
-    // 请求返回 401，由 apiFetch 统一跳转登录页。
-    // 不再用本地 getSession() 预判，避免「本地无会话但服务端可恢复」时被误踢走。
     setInput("");
     sendMessage({ text: t });
   };
 
   const startVoice = () => {
+    // 语音按钮也不再进入识别态：未登录直接去登录页
+    if (signedIn === false) {
+      void redirectToLogin();
+      return;
+    }
     const SR =
-      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: unknown })
+      (window as unknown as {
+        SpeechRecognition?: new () => SpeechRecognitionLike;
+        webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+      }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
         .webkitSpeechRecognition;
     if (!SR) {
-      submit("（当前浏览器不支持语音输入，请用文字）");
+      setVoiceError("当前浏览器不支持语音输入，请用文字输入");
       return;
     }
     if (listening) {
@@ -346,28 +439,50 @@ function Chat({
       setListening(false);
       return;
     }
-    const rec = new (SR as new () => {
-      lang: string;
-      interimResults: boolean;
-      maxAlternatives: number;
-      start(): void;
-      stop(): void;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: (() => void) | null;
-      onend: (() => void) | null;
-    })();
-    rec.lang = "zh-CN";
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
-    rec.onresult = (e) => {
-      const text = e.results?.[0]?.[0]?.transcript ?? "";
-      if (text.trim()) submit(text.trim());
-    };
-    rec.onerror = () => setListening(false);
-    rec.onend = () => setListening(false);
-    recRef.current = rec;
-    rec.start();
-    setListening(true);
+
+    setVoiceError(null);
+    let rec: SpeechRecognitionLike;
+    try {
+      rec = new SR();
+      rec.lang = "zh-CN";
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.onresult = (e) => {
+        // 逐条拼接：final 片段直接提交，interim 片段回显到输入框让用户看到正在识别的文字
+        let finalText = "";
+        let interimText = "";
+        for (let i = 0; i < e.results.length; i++) {
+          const alt = e.results[i];
+          const text = alt?.[0]?.transcript ?? "";
+          if (alt?.isFinal) finalText += text;
+          else interimText += text;
+        }
+        if (finalText.trim()) {
+          setInput("");
+          submit(finalText.trim());
+        } else if (interimText) {
+          setInput(interimText);
+        }
+      };
+      rec.onerror = (e) => {
+        setListening(false);
+        const code = e.error ?? "";
+        if (code === "not-allowed" || code === "service-not-allowed")
+          setVoiceError("麦克风权限被拒绝，请在浏览器设置中允许麦克风后重试");
+        else if (code === "network")
+          setVoiceError("语音识别网络异常，请检查网络或改用文字输入");
+        else if (code === "no-speech")
+          setVoiceError("没有听到声音，请靠近麦克风再试或改用文字输入");
+        else setVoiceError("语音识别失败，请改用文字输入");
+      };
+      rec.onend = () => setListening(false);
+      recRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch {
+      setVoiceError("无法启动语音识别，请检查麦克风权限或改用文字输入");
+      setListening(false);
+    }
   };
 
   const isBusy = status === "submitted" || status === "streaming";
@@ -383,7 +498,9 @@ function Chat({
           </Row>
         )}
 
-        <StatsQuickList ledgerId={ledgerId} version={statsVersion} onQuery={submit} />
+        {showStatsQuickList && (
+          <StatsQuickList ledgerId={ledgerId} version={statsVersion} onQuery={submit} />
+        )}
 
         {messages.map((m) => {
           const role = m.role === "user" ? "user" : "ai";
@@ -465,6 +582,12 @@ function Chat({
             <Chip icon={<List className="h-3 w-3" />} label="最近5笔" onClick={() => submit("最近5笔")} />
             <Chip icon={<CalendarDays className="h-3 w-3" />} label="今天支出" onClick={() => submit("今天支出")} />
           </div>
+          {voiceError && (
+            <p className="mb-2 flex items-start gap-1.5 text-[11px] text-rose-300">
+              <TriangleAlert className="mt-px h-3 w-3 flex-none" />
+              {voiceError}
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <input
               value={input}

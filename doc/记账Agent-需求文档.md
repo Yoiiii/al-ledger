@@ -26,8 +26,8 @@
 | 多用户 + 登录 | Supabase Auth，邮箱密码登录/注册，服务端 Cookie 会话 |
 | 多账本 + 共享 | 账本切换器、成员邀请 `invite_ledger_member()`、RLS 隔离 |
 | 预算与超支提醒 | `budgets` / `notifications` / `budget_usage()` |
-| 个人资料 | 昵称写入 `profiles` |
-| 统计快览列表 | 首页消息区顶部常驻「今日支出 / 本月支出 / 本月收入」金额列表 |
+| 个人资料 | 昵称、对话统计栏开关写入 `profiles`；开关默认关闭，多设备同步 |
+| 统计快览列表 | 默认关闭；在「我的 → 显示设置」开启后，首页消息区顶部显示「今日支出 / 本月支出 / 本月收入」金额列表（偏好存 `profiles.show_stats_quick_list`，随账号多设备同步） |
 | 撤销（即时纠错） | 本次会话内新产生的记账卡片带「撤销」按钮，刷新或切会话后消失 |
 
 ### 1.2 表设计就绪、UI 未开放
@@ -101,7 +101,7 @@
 1. **Header**：账本切换器、会话历史入口
 2. **消息流**（滚动区）
    - 欢迎语（AI 文字卡片）
-   - **统计快览列表**：今日支出 / 本月支出 / 本月收入，直接显示金额，点击发对应问句给 AI
+   - **统计快览列表**（默认关闭，由「我的 → 显示设置」开关控制）：开启后显示今日支出 / 本月支出 / 本月收入，点击发对应问句给 AI
    - 用户消息：右侧渐变气泡
    - AI 文字：带「小账房」标题栏的卡片
    - 工具结果：记账卡 / 账单列表卡 / 统计卡
@@ -145,7 +145,7 @@
 
 ## 5. 数据模型
 
-Supabase Postgres，DDL 见 `supabase/migrations/0001_init.sql`（可重复执行，自动为存量用户回填默认资料/账本/字典）。16 张表全部启用 RLS：
+Supabase Postgres，DDL 见 `supabase/migrations/0001_init.sql`（可重复执行，自动为存量用户回填默认资料/账本/字典）；对话统计栏偏好在增量迁移 `0002_add_show_stats_quick_list.sql`（给 `profiles` 加 `show_stats_quick_list boolean not null default false`，需在 Supabase SQL Editor 执行一次）。16 张表全部启用 RLS：
 
 `profiles` / `ledgers` / `ledger_members` / `categories` / `payment_methods` / `tags` / `receipts` / `recurring_rules` / `transactions`（核心流水，软删 `deleted_at`）/ `transaction_tags` / `transaction_revisions` / `budgets` / `notifications` / `exports` / `chat_sessions` / `chat_messages`（`seq` 保证会话内顺序）。
 
@@ -158,7 +158,7 @@ Supabase Postgres，DDL 见 `supabase/migrations/0001_init.sql`（可重复执�
 **架构：网页端 → Next.js 服务端 → Supabase。** 业务数据全部由服务端访问 Supabase，前端只调本站 `/api/*`。
 
 - **会话存储**：Supabase Auth 会话写入 Cookie（`@supabase/ssr` 的 `createBrowserClient`），服务端可读；不用 localStorage。
-- **页面守卫**：`proxy.ts` → `lib/supabase/proxy.ts`，服务端读 Cookie 判定。未登录页面请求 307 到 `/auth/login?redirectTo=...`；`/api/*` 不重定向，由路由返回 401，前端 `apiFetch` 统一跳登录。登录页不在服务端做自动回跳（防 401 循环），由客户端组件在确认已登录后整页跳首页。
+- **页面守卫**：`proxy.ts` → `lib/supabase/proxy.ts`，服务端读 Cookie 判定。未登录可访问首页 `/` 与 `/auth/*`；其余业务页（`/bills`、`/stats`、`/profile` 等）HTML 导航 307 到 `/auth/login?redirectTo=...`。`/api/*` 不重定向，由路由返回 401，前端 `apiFetch` 统一跳登录（即「先进首页，用功能时再登录」）。登录页不在服务端做自动回跳（防 401 循环），由客户端组件在确认已登录后整页跳首页。
 - **会话自动刷新（关键）**：`lib/supabase/proxy.ts`（中间件）每次页面请求用 `createServerClient` 调 `auth.getUser()`，access token 过期时 SDK 自动用 refresh token 续期并把新 cookie 写回响应——这是「会话能长期保持、不会过一段时间 API 变 401」的根本机制。`getUser()` 带 8 秒超时，服务端网络不通时不拖慢请求。
 - **服务端鉴权**：`lib/supabase/require-user.ts` 优先用轻量工具 `lib/supabase/cookie-session.ts` 直接解析会话 Cookie 判断 token 是否过期；未过期则跳过网络校验（避免 `/api/stats` 多次重复调 `getUser()`）；已过期才走 SSR `getUser()` 触发刷新；两者都失败才回退本地 cookie 判定，不无差别 401。
 - **数据客户端**：`lib/supabase/server.ts` 的 `createSSRClient` / `createAuthClient` 用 `@supabase/ssr` 构造可读写 cookie 的服务端客户端，PostgREST + RLS 用会话 token 校验每次读写。
@@ -193,7 +193,7 @@ Supabase Postgres，DDL 见 `supabase/migrations/0001_init.sql`（可重复执�
 | 响应 | 记账端到端 ≤ 3s；统计聚合在数据库完成 |
 | 流式 | AI 回复流式；工具结果实时渲染为卡片 |
 | 安全 | API Key 仅服务端；金额/日期/枚举 Zod 校验；账本 ID 服务端注入；RLS 按用户 + 账本成员隔离 |
-| 鉴权 | 未登录任何页面导航跳登录；登录页已登录自动回首页；API 401 统一处理不循环 |
+| 鉴权 | 未登录可先访问首页，业务页导航跳登录；登录页已登录自动回首页；API 401 统一处理不循环 |
 | 兼容 | Chrome / Safari 最新两版；移动端优先；语音为浏览器原生 API（不支持时降级） |
 | 构建 | `pnpm exec tsc --noEmit`、`pnpm lint` 必须通过 |
 
@@ -224,8 +224,8 @@ Supabase Postgres，DDL 见 `supabase/migrations/0001_init.sql`（可重复执�
 - [ ] 「午饭35打车12」→ 入库两条；记完第二笔后第一笔的撤销按钮仍在
 - [ ] 新记账卡片撤销 → 记录软删、按钮立即消失
 - [ ] 刷新页面 / 切换会话后，历史消息不再有撤销按钮
-- [ ] 首页统计快览列表显示今日/本月金额，账本切换与记账后自动刷新
-- [ ] 未登录访问任意业务页 → 跳登录；登录后回首页；API 401 不无限循环
+- [ ] 默认不显示统计快览列表；开启开关后显示今日/本月金额，账本切换与记账后自动刷新
+- [ ] 未登录可直接进首页；使用功能触发 401 → 跳登录；业务页导航跳登录；登录后回首页且不无限循环
 - [ ] AI 文字与卡片内容不重复；短文本气泡不异常换行
 - [ ] `pnpm exec tsc --noEmit`、`pnpm lint` 通过
 
@@ -250,7 +250,7 @@ components/
 lib/
   tools.ts transactions.ts ledgers.ts api.ts
   supabase/{client,server,require-user,cookie-session,proxy}.ts
-supabase/migrations/0001_init.sql
+supabase/migrations/{0001_init,0002_add_show_stats_quick_list}.sql
 proxy.ts instrumentation.ts
 doc/记账Agent-需求文档.md
 ```
