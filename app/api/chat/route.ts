@@ -1,5 +1,5 @@
-import { createOpenAI } from "@ai-sdk/openai";
 import { streamText, stepCountIs, convertToModelMessages, type UIMessage } from "ai";
+import { resolveAiModel } from "@/lib/ai-model";
 import { createTools } from "@/lib/tools";
 import { requireUserId } from "@/lib/supabase/require-user";
 import { assertLedgerAccess } from "@/lib/ledgers";
@@ -35,11 +35,9 @@ export async function POST(req: Request) {
     return new Response("未登录，请先登录后再记账", { status: 401 });
   }
 
-  if (!process.env.DEEPSEEK_API_KEY) {
-    return new Response(
-      "未配置 DEEPSEEK_API_KEY，无法调用大模型。请在 .env.local 中配置后重启。",
-      { status: 200 },
-    );
+  const resolvedModel = resolveAiModel();
+  if (!resolvedModel.ok) {
+    return new Response(resolvedModel.errorMessage, { status: 200 });
   }
 
   let messages: UIMessage[];
@@ -74,13 +72,8 @@ export async function POST(req: Request) {
   }
 
   try {
-    const deepseek = createOpenAI({
-      apiKey: process.env.DEEPSEEK_API_KEY,
-      baseURL: "https://api.deepseek.com",
-    });
-
     const result = streamText({
-      model: deepseek("deepseek-chat"),
+      model: resolvedModel.model,
       system: SYSTEM.replace(
         "{{currentTime}}",
         new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" }),
@@ -91,7 +84,12 @@ export async function POST(req: Request) {
     });
 
     return result.toUIMessageStreamResponse();
-  } catch {
+  } catch (err) {
+    console.error("[ai-ledger] AI model invocation failed:", {
+      provider: resolvedModel.providerKey,
+      model: resolvedModel.modelId,
+      error: err,
+    });
     return new Response("模型调用失败，请稍后重试", { status: 500 });
   }
 }
